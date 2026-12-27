@@ -1,0 +1,106 @@
+# Builds one SeeWork version from mgx757/seework, signs it with the update key and publishes it here.
+# Run it from the Actions tab, or: gh workflow run release.yml --repo mgx757/seework-releases -f version=0.4.0-beta.23
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version in package.json on master, for example 0.4.0-beta.23
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release
+
+env:
+  SOURCE: mgx757/seework
+
+jobs:
+  build:
+    name: Build the installer
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: master
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the version and that this code passed its checks
+        id: source
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?$ ]] || { echo "::error::Bad version: $VERSION"; exit 1; }
+          FOUND=$(node -p "require('./package.json').version")
+          [ "$FOUND" = "$VERSION" ] || { echo "::error::master is at $FOUND, not $VERSION"; exit 1; }
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "::error::v$VERSION is already published"; exit 1; fi
+          # The same files may have been checked on the merged branch, before the merge commit's own checks finish.
+          TREE=$(git rev-parse 'HEAD^{tree}')
+          for c in $(git rev-list --no-walk HEAD 'HEAD^@'); do
+            [ "$(git rev-parse "$c^{tree}")" = "$TREE" ] || continue
+            BAD=$(gh api "repos/$SOURCE/commits/$c/check-runs?per_page=100" --jq '[.check_runs[] | select(.name | test("^(Build, test|Audit)")) | select(.conclusion != "success")] | length')
+            GOOD=$(gh api "repos/$SOURCE/commits/$c/check-runs?per_page=100" --jq '[.check_runs[] | select(.name | test("^Build, test")) | select(.conclusion == "success")] | length')
+            if [ "$BAD" = 0 ] && [ "$GOOD" != 0 ]; then echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"; exit 0; fi
+          done
+          echo "::error::The checks for this code have not all passed yet."; exit 1
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.22.1'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm desktop:build:unsigned
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: installer
+          path: .desktop-release/unsigned/SeeWork-Setup.exe
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  # A separate job: the update key is never on the machine that runs the project's packages.
+  publish:
+    name: Sign and publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: installer
+          path: out
+      - name: Sign the update
+        env:
+          VERSION: ${{ inputs.version }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: node scripts/sign-update.mjs "$VERSION" out/SeeWork-Setup.exe > out/hash
+      - name: Publish
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          HASH=$(cat out/hash)
+          echo "$HASH  SeeWork-Setup.exe" > out/SeeWork-Setup.exe.sha256
+          node scripts/release-notes.mjs "v$VERSION" "$HASH" out/notes.md
+          FLAGS=(); [[ "$VERSION" == *-* ]] && FLAGS+=(--prerelease)
+          gh release create "v$VERSION" out/SeeWork-Setup.exe out/SeeWork-Setup.exe.sig out/SeeWork-Setup.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" --title "SeeWork $VERSION" --notes-file out/notes.md "${FLAGS[@]}"
