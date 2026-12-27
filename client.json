@@ -1,0 +1,10 @@
+{
+  "client_id": "https://mgx757.github.io/seework-releases/client.json",
+  "client_name": "SeeWork",
+  "client_uri": "https://github.com/mgx757/seework",
+  "redirect_uris": ["http://127.0.0.1:47613/callback", "http://127.0.0.1/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "application_type": "native"
+}
