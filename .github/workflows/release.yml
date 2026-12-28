@@ -64,7 +64,10 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: installer
-          path: .desktop-release/unsigned/SeeWork-Setup.exe
+          # The block map lets the app download only what changed since its own version.
+          path: |
+            .desktop-release/unsigned/SeeWork-Setup.exe
+            .desktop-release/unsigned/SeeWork-Setup.exe.blockmap
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
@@ -102,5 +105,5 @@ jobs:
           echo "$HASH  SeeWork-Setup.exe" > out/SeeWork-Setup.exe.sha256
           node scripts/release-notes.mjs "v$VERSION" "$HASH" out/notes.md
           FLAGS=(); [[ "$VERSION" == *-* ]] && FLAGS+=(--prerelease)
-          gh release create "v$VERSION" out/SeeWork-Setup.exe out/SeeWork-Setup.exe.sig out/SeeWork-Setup.exe.sha256 \
+          gh release create "v$VERSION" out/SeeWork-Setup.exe out/SeeWork-Setup.exe.blockmap out/SeeWork-Setup.exe.sig out/SeeWork-Setup.exe.sha256 \
             --repo "$GITHUB_REPOSITORY" --title "SeeWork $VERSION" --notes-file out/notes.md "${FLAGS[@]}"
