@@ -109,7 +109,8 @@ jobs:
         with:
           version: v0.4.5
       - name: Check that the tool runs
-        run: msstore publish --help
+        # Any other command needs a sign-in first, even with --help
+        run: msstore --help
       - name: Sign in to Partner Center
         if: ${{ inputs.mode != 'check' }}
         env:
