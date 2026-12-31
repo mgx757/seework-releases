@@ -1,0 +1,130 @@
+# Builds the Microsoft Store package of a version that is already published here, and hands it to Partner Center.
+# Run it by hand only: gh workflow run store.yml --repo mgx757/seework-releases -f version=0.4.0-beta.33 -f mode=check
+#
+#   check  builds the package and stops. Needs no secrets.
+#   draft  uploads it as a draft. Someone reviews it in Partner Center and presses submit there.
+#   send   uploads it and submits it for certification.
+#
+# draft and send replace any draft or submission that is still open in Partner Center.
+# Secrets, in the microsoft-store environment: AZURE_AD_TENANT_ID, AZURE_AD_APPLICATION_CLIENT_ID,
+# AZURE_AD_APPLICATION_SECRET and SELLER_ID.
+name: Microsoft Store
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: A version published on this repository, for example 0.4.0-beta.33
+        required: true
+        type: string
+      mode:
+        description: check = build only, draft = upload without submitting, send = submit for certification
+        required: true
+        type: choice
+        options: [check, draft, send]
+        default: check
+
+permissions: {}
+
+concurrency:
+  group: microsoft-store
+
+env:
+  SOURCE: mgx757/seework
+
+jobs:
+  build:
+    name: Build the Store package
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: master
+          fetch-depth: 200
+          persist-credentials: false
+      # master may already hold work that is not released, sometimes under the same version number.
+      - name: Go to the code of the published version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || { echo "::error::Bad version: $VERSION"; exit 1; }
+          AT=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json publishedAt,isDraft --jq 'select(.isDraft | not) | .publishedAt') || { echo "::error::v$VERSION is not published here"; exit 1; }
+          [ -n "$AT" ] || { echo "::error::v$VERSION is still a draft"; exit 1; }
+          COMMIT=$(git log --first-parent --until="$AT" -1 --format=%H)
+          [ -n "$COMMIT" ] || { echo "::error::No code found from before $AT"; exit 1; }
+          git checkout --quiet "$COMMIT"
+          FOUND=$(node -p "require('./package.json').version")
+          [ "$FOUND" = "$VERSION" ] || { echo "::error::The code at $AT is $FOUND, not $VERSION"; exit 1; }
+          echo "Building $VERSION from $COMMIT (published $AT)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.22.1'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm desktop:build:store
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: store-package
+          path: .desktop-release/store/SeeWork.msix
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  # A separate job: the Store keys are never on the machine that runs the project's packages.
+  store:
+    name: ${{ inputs.mode == 'check' && 'Check the package and the Store tool' || 'Hand the package to Partner Center' }}
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 45
+    environment: ${{ inputs.mode != 'check' && 'microsoft-store' || '' }}
+    env:
+      PRODUCT: 9PH83166X0N8
+      IDENTITY: OzillaFlow.seework
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: store-package
+          path: out
+      - name: Read the package's name and version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path out/SeeWork.msix))
+          try {
+            $reader = [IO.StreamReader]::new($zip.GetEntry('AppxManifest.xml').Open())
+            $id = ([xml]$reader.ReadToEnd()).Package.Identity
+          } finally { $zip.Dispose() }
+          if ($id.Name -ne $env:IDENTITY) { throw "Unexpected package name: $($id.Name)" }
+          "Package $($id.Name) $($id.Version), mode $env:MODE" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+      - name: Install Microsoft's Store tool
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+        with:
+          version: v0.4.5
+      - name: Check that the tool runs
+        run: msstore publish --help
+      - name: Sign in to Partner Center
+        if: ${{ inputs.mode != 'check' }}
+        env:
+          TENANT: ${{ secrets.AZURE_AD_TENANT_ID }}
+          CLIENT: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+          SELLER: ${{ secrets.SELLER_ID }}
+        run: |
+          foreach ($name in 'TENANT', 'CLIENT', 'SECRET', 'SELLER') {
+            if (-not [Environment]::GetEnvironmentVariable($name)) { throw "A secret is missing in the microsoft-store environment: $name" }
+          }
+          msstore reconfigure --tenantId $env:TENANT --sellerId $env:SELLER --clientId $env:CLIENT --clientSecret $env:SECRET
+      - name: Upload as a draft
+        if: ${{ inputs.mode == 'draft' }}
+        run: msstore publish out/SeeWork.msix --appId $env:PRODUCT --uploadTimeout 1800 --noCommit
+      - name: Upload and submit
+        if: ${{ inputs.mode == 'send' }}
+        run: msstore publish out/SeeWork.msix --appId $env:PRODUCT --uploadTimeout 1800
